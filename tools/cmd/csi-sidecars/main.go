@@ -289,6 +289,9 @@ func main() {
 	if err := validateControllers(controllersToEnable); err != nil {
 		klog.Fatal(err)
 	}
+	if config.Configuration.LegacyRolloutSelector != "" && !standardflags.Configuration.LeaderElection {
+		klog.Fatal("--legacy-rollout-selector requires --leader-election")
+	}
 	kubeClientConfig, err := buildAIOKubeConfig(standardflags.Configuration, config.Configuration.Master)
 	if err != nil {
 		klog.Fatalf("Failed to build AIO Kubernetes client config: %v", err)

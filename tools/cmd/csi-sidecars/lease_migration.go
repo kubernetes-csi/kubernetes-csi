@@ -34,19 +34,20 @@ import (
 	"github.com/kubernetes-csi/csi-sidecars/pkg/attacher/pkg/features"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/uuid"
+	"k8s.io/apimachinery/pkg/util/wait"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	clientleaderelection "k8s.io/client-go/tools/leaderelection"
 	"k8s.io/client-go/tools/leaderelection/resourcelock"
 	"k8s.io/client-go/util/retry"
+	"k8s.io/klog/v2"
 )
 
 const migrationStatusAnnotation = "aio.csi.k8s.io/migration-status"
 const migrationReleasePendingAnnotation = "aio.csi.k8s.io/migration-release-pending"
-
-type consolidatedLeaseContextKey struct{}
 
 type leaseRef struct {
 	namespace string
@@ -139,6 +140,13 @@ func runWithConsolidatedLease(ctx context.Context, kubeConfig *rest.Config, enab
 		}
 	}()
 
+	if err := prepareElection(electionCtx, client, opts, config.Configuration.LegacyRolloutSelector, healthCheck); err != nil {
+		if shutdownRequested() && errors.Is(err, context.Canceled) {
+			return nil
+		}
+		return err
+	}
+
 	clientleaderelection.RunOrDie(electionCtx, consolidatedElectionConfig(lock, opts, healthCheck,
 		clientleaderelection.LeaderCallbacks{
 			OnStartedLeading: func(leaderCtx context.Context) {
@@ -159,7 +167,7 @@ func runWithConsolidatedLease(ctx context.Context, kubeConfig *rest.Config, enab
 				close(stopMigrationWatcher)
 				cancelMigration()
 				if err == nil && leaderCtx.Err() == nil && !shutdownRequested() {
-					err = run(context.WithValue(leaderCtx, consolidatedLeaseContextKey{}, healthCheck))
+					err = run(leaderCtx)
 				}
 				if shutdownRequested() && errors.Is(err, context.Canceled) {
 					err = nil
@@ -191,6 +199,61 @@ func runWithConsolidatedLease(ctx context.Context, kubeConfig *rest.Config, enab
 		return err
 	}
 	return nil // follower stopped on SIGTERM or SIGINT
+}
+
+func prepareElection(ctx context.Context, client kubernetes.Interface, opts standardflags.SidecarConfiguration, selector string, healthCheck *clientleaderelection.HealthzAdaptor) error {
+	namespace := defaultLeaderElectionNamespace()
+	check := func(ctx context.Context) (bool, error) {
+		return legacyWorkloadStopped(ctx, client, namespace, selector)
+	}
+	stopped := true
+	if selector != "" {
+		parsed, err := labels.Parse(selector)
+		if err != nil || parsed.Empty() {
+			return fmt.Errorf("invalid --legacy-rollout-selector %q", selector)
+		}
+		// Check access before the first successful kubelet probe.
+		stopped, err = check(ctx)
+		if err != nil {
+			return err
+		}
+	}
+	if opts.HttpEndpoint != "" {
+		if opts.MetricsAddress != "" {
+			return fmt.Errorf("only one of --metrics-address and --http-endpoint can be set")
+		}
+		if err := sharedHTTP.listenForElection(opts.HttpEndpoint, healthCheck); err != nil {
+			return fmt.Errorf("start leader election HTTP endpoint: %w", err)
+		}
+	}
+	if stopped {
+		return nil
+	}
+	klog.InfoS("Waiting for legacy ReplicaSets and Pods to drain", "namespace", namespace, "selector", selector)
+	return wait.PollUntilContextCancel(ctx, opts.LeaderElectionRetryPeriod, false, check)
+}
+
+// During a forward Deployment rollout, the old ReplicaSets must have observed
+// scale-down before an empty Pod list can establish that the old sidecars are gone.
+func legacyWorkloadStopped(ctx context.Context, client kubernetes.Interface, namespace, selector string) (bool, error) {
+	options := metav1.ListOptions{LabelSelector: selector}
+	sets, err := client.AppsV1().ReplicaSets(namespace).List(ctx, options)
+	if err != nil {
+		return false, fmt.Errorf("list legacy ReplicaSets in %s: %w", namespace, err)
+	}
+	drained := true
+	for _, rs := range sets.Items {
+		if rs.Spec.Replicas == nil || *rs.Spec.Replicas != 0 || rs.Status.ObservedGeneration < rs.Generation {
+			drained = false
+			break
+		}
+	}
+	// Include terminating Pods, which can still renew or reacquire a legacy Lease.
+	pods, err := client.CoreV1().Pods(namespace).List(ctx, options)
+	if err != nil {
+		return false, fmt.Errorf("list legacy Pods in %s: %w", namespace, err)
+	}
+	return drained && len(pods.Items) == 0, nil
 }
 
 func consolidatedElectionConfig(lock resourcelock.Interface, opts standardflags.SidecarConfiguration, healthCheck *clientleaderelection.HealthzAdaptor, callbacks clientleaderelection.LeaderCallbacks) clientleaderelection.LeaderElectionConfig {

@@ -94,13 +94,45 @@ once and released.
 
 ### Migrating from individual controller sidecars
 
-For the Alpha AIO migration, stop **all** old attacher, provisioner, resizer,
-and snapshotter replicas for this driver before starting AIO, and prevent an
-operator or GitOps controller from recreating them. Do not use an overlapping
-rolling update. Start AIO with `--leader-election`; this uses one Lease named
+Start AIO with `--leader-election`. It uses one Lease named
 `csi-sidecars-<driver>` in the leader-election namespace, with the driver name
 sanitized as in the individual sidecars. Without that flag, the single-replica
 mode has no Lease migration guard.
+
+For a forward RollingUpdate of a Deployment, pass `--legacy-rollout-selector`
+on every new AIO replica. The selector must match **all old ReplicaSets and
+Pods for the controllers being migrated**, including standbys, in the AIO
+Pod's namespace. It must exclude the new revision. For example, if the
+Deployment already selects `app=csi-controller`, add `sidecar-mode: aio` to
+the new Pod template's labels and use these AIO container settings:
+
+```yaml
+args:
+  - --controllers=attacher,provisioner,resizer,snapshotter
+  - --leader-election
+  - --legacy-rollout-selector=app=csi-controller,sidecar-mode!=aio
+  - --http-endpoint=:18080
+readinessProbe:
+  httpGet: {path: /healthz/leader-election, port: 18080}
+livenessProbe:
+  httpGet: {path: /healthz/leader-election, port: 18080}
+```
+
+Before upgrading, check the selection with
+`kubectl -n <namespace> get rs,pods -l 'app=csi-controller,sidecar-mode!=aio'`.
+For a single old revision, `app=csi-controller,pod-template-hash=<old-hash>`
+also selects its existing ReplicaSet and Pods using Kubernetes' built-in labels.
+Apply the updated RBAC so AIO can list ReplicaSets and Pods there. During the
+rollout a new Pod can pass both probes while the old leader continues working.
+AIO waits for every selected ReplicaSet to observe zero desired replicas and
+for every selected Pod to disappear, including terminating Pods. It then enters
+the shared election and migrates the old Leases. Reconciliation pauses between
+the last old leader stopping and the new leader starting its controllers.
+The probe reports election health on both leaders and standbys. Check the
+completion annotation, the current holder, and its renewals to verify handoff.
+
+If the selector is omitted, stop all old replicas before starting AIO. In
+either workflow, keep legacy workloads from being recreated after handoff.
 
 All AIO replicas for the same driver and leader-election namespace share that
 Lease and must use the same `--controllers` set. Only the elected replica runs

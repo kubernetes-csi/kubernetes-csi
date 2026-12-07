@@ -19,20 +19,143 @@ package main
 import (
 	"context"
 	"errors"
+	"net/http"
 	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	csileaderelection "github.com/kubernetes-csi/csi-lib-utils/leaderelection"
 	"github.com/kubernetes-csi/csi-lib-utils/standardflags"
+	appsv1 "k8s.io/api/apps/v1"
 	coordinationv1 "k8s.io/api/coordination/v1"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes/fake"
 	clienttesting "k8s.io/client-go/testing"
 	clientleaderelection "k8s.io/client-go/tools/leaderelection"
+	"k8s.io/utils/ptr"
 )
+
+func TestRollingMigrationServesProbesBeforeElection(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	t.Setenv("POD_NAMESPACE", "driver")
+	opts := migrationTestOptions()
+	opts.HttpEndpoint = "127.0.0.1:0"
+	opts.LeaderElectionNamespace = "locks"
+	previous, path := sharedHTTP, standardflags.Configuration.MetricsPath
+	endpoint := &aioHTTPEndpoint{}
+	sharedHTTP, standardflags.Configuration.MetricsPath = endpoint, "/metrics"
+	t.Cleanup(func() {
+		sharedHTTP, standardflags.Configuration.MetricsPath = previous, path
+		if endpoint.listener != nil {
+			endpoint.listener.Close()
+		}
+	})
+
+	now := metav1.Now()
+	oldPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Name: "old", Namespace: "driver", Labels: map[string]string{"app": "driver"},
+		DeletionTimestamp: &now, Finalizers: []string{"test"},
+	}}
+	newPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Name: "new", Namespace: "driver", Labels: map[string]string{"app": "driver", "mode": "aio"},
+	}}
+	client := fake.NewClientset(oldPod, newPod)
+	done := make(chan struct{})
+	var prepareErr error
+	go func() {
+		defer close(done)
+		prepareErr = prepareElection(ctx, client, opts, "app=driver,mode!=aio", clientleaderelection.NewLeaderHealthzAdaptor(time.Second))
+	}()
+	// Join on failure too, before restoring the process-wide listener.
+	defer func() {
+		cancel()
+		<-done
+	}()
+	var address string
+	if err := wait.PollUntilContextCancel(ctx, time.Millisecond, true, func(context.Context) (bool, error) {
+		endpoint.mu.Lock()
+		defer endpoint.mu.Unlock()
+		if endpoint.listener == nil {
+			return false, nil
+		}
+		address = endpoint.listener.Addr().String()
+		return true, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	httpClient := &http.Client{Timeout: time.Second}
+	resp, err := httpClient.Get("http://" + address + csileaderelection.HealthCheckerAddress)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("standby probe returned %s", resp.Status)
+	}
+	select {
+	case <-done:
+		t.Fatalf("entered election with a terminating legacy Pod: %v", prepareErr)
+	default:
+	}
+	if err := client.CoreV1().Pods("driver").Delete(ctx, "old", metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+		if prepareErr != nil {
+			t.Fatal(prepareErr)
+		}
+	case <-ctx.Done():
+		t.Fatal("election did not unblock after the legacy Pod exited")
+	}
+}
+
+func TestLegacyReplicaSetMustObserveScaleDown(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		replicas int32
+		observed int64
+		stopped  bool
+	}{
+		{"old ReplicaSet can replace a missing Pod", 1, 2, false},
+		{"scale-down has not been observed", 0, 1, false},
+		{"scale-down observed and Pods gone", 0, 2, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rs := &appsv1.ReplicaSet{
+				ObjectMeta: metav1.ObjectMeta{Name: "old", Namespace: "driver", Generation: 2, Labels: map[string]string{"app": "driver"}},
+				Spec:       appsv1.ReplicaSetSpec{Replicas: ptr.To(tc.replicas)},
+				Status:     appsv1.ReplicaSetStatus{ObservedGeneration: tc.observed},
+			}
+			got, err := legacyWorkloadStopped(context.Background(), fake.NewClientset(rs), "driver", "app=driver")
+			if err != nil || got != tc.stopped {
+				t.Fatalf("stopped = %t, err = %v, want %t", got, err, tc.stopped)
+			}
+		})
+	}
+}
+
+func TestRollingMigrationRejectsUnreadableLegacyWorkload(t *testing.T) {
+	for _, resource := range []string{"replicasets", "pods"} {
+		t.Run(resource, func(t *testing.T) {
+			client := fake.NewClientset()
+			denied := errors.New("list denied")
+			client.PrependReactor("list", resource, func(clienttesting.Action) (bool, runtime.Object, error) {
+				return true, nil, denied
+			})
+			err := prepareElection(context.Background(), client, migrationTestOptions(), "app=driver", nil)
+			if !errors.Is(err, denied) {
+				t.Fatalf("prepareElection returned %v, want list error", err)
+			}
+		})
+	}
+}
 
 func TestLegacyLeaseRefs(t *testing.T) {
 	enabled := map[string]bool{"attacher": true, "provisioner": true, "resizer": true, "snapshotter": true}

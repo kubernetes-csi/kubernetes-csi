@@ -268,7 +268,7 @@ commit.message = new_message.encode()
     sed -i '/github.com\/kubernetes-csi\/csi-lib-utils\/leaderelection"/d' "${NEW_FILE}"
     sed -i 's/server.SetupSignalHandler()/processShutdown/g' "${NEW_FILE}"
     sed -i '/^\tleaderelection\.RunWithLeaderElection($/,/^\t)$/c\
-\trunAIOController(ctx, run, mux, utilfeature.DefaultFeatureGate.Enabled(features.ReleaseLeaderElectionOnExit))' "${NEW_FILE}"
+\trunAIOController(ctx, run, utilfeature.DefaultFeatureGate.Enabled(features.ReleaseLeaderElectionOnExit))' "${NEW_FILE}"
 
     # Dead imports
     sed -i '/goflag/d' "${NEW_FILE}"

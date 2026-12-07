@@ -50,10 +50,9 @@ overrides the API server URL. When none is set, AIO uses in-cluster configuratio
 
 The enabled controllers require the corresponding driver capabilities and
 Kubernetes permissions; snapshot support also requires the snapshot CRDs and
-separate snapshot-controller. Multiple controllers cannot yet share
-`--http-endpoint` or `--metrics-address`.
-For a migration from individual sidecars, follow the stop-before-start and
-legacy Lease steps in the [deployment guide](deploy/README.md).
+separate snapshot-controller. AIO controllers share the configured HTTP endpoint.
+For a rolling migration from individual sidecars, configure the legacy workload
+selector and probes in the [deployment guide](deploy/README.md#migrating-from-individual-controller-sidecars).
 
 Build and inspect local container images without publishing them:
 

@@ -18,7 +18,6 @@ package main
 
 import (
 	"context"
-	"net/http"
 	"testing"
 	"time"
 )
@@ -81,7 +80,7 @@ func TestControllerWithoutLeaderElectionStopsOnSignal(t *testing.T) {
 		runAIOController(context.Background(), func(ctx context.Context) {
 			close(running)
 			<-ctx.Done()
-		}, http.NewServeMux(), false)
+		}, false)
 		close(done)
 	}()
 	awaitElectionEvent(t, "controller startup", running)

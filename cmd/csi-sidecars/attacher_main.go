@@ -55,7 +55,7 @@ const (
 
 // Command line flags
 
-func attacher_main(ctx context.Context, config *rest.Config) {
+func attacher_main(ctx context.Context, config *rest.Config, startup *controllerStartup) {
 
 	logger := klog.Background()
 
@@ -254,7 +254,7 @@ func attacher_main(ctx context.Context, config *rest.Config) {
 		}
 	}
 
-	runAIOController(ctx, run, utilfeature.DefaultFeatureGate.Enabled(features.ReleaseLeaderElectionOnExit))
+	startup.runController(ctx, csiAttacher, run, utilfeature.DefaultFeatureGate.Enabled(features.ReleaseLeaderElectionOnExit))
 }
 
 func supportsControllerCapabilities(ctx context.Context, csiConn *grpc.ClientConn) (bool, bool, bool, bool, error) {

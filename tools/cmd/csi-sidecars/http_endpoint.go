@@ -18,16 +18,19 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"slices"
 	"sync"
 
+	csileaderelection "github.com/kubernetes-csi/csi-lib-utils/leaderelection"
 	"github.com/kubernetes-csi/csi-lib-utils/metrics"
 	"github.com/kubernetes-csi/csi-lib-utils/standardflags"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	dto "github.com/prometheus/client_model/go"
+	clientleaderelection "k8s.io/client-go/tools/leaderelection"
 	"k8s.io/component-base/metrics/legacyregistry"
 	"k8s.io/klog/v2"
 )
@@ -47,10 +50,30 @@ type aioHTTPEndpoint struct {
 	metrics    http.ServeMux
 }
 
-var sharedHTTP aioHTTPEndpoint
+var sharedHTTP = &aioHTTPEndpoint{}
 
-// Each controller contributes its own routes and registries. The address is a
-// process-wide flag, so only the first controller needs to bind it.
+// A standby is probeable once every controller reaches its election boundary.
+func (e *aioHTTPEndpoint) listenForElection(addr string, ready <-chan struct{}, watchdogs []*clientleaderelection.HealthzAdaptor) error {
+	mux := http.NewServeMux()
+	mux.HandleFunc(csileaderelection.HealthCheckerAddress, func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-ready:
+		default:
+			http.Error(w, "controllers initializing", http.StatusServiceUnavailable)
+			return
+		}
+		for _, watchdog := range watchdogs {
+			if err := watchdog.Check(r); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+		}
+		fmt.Fprint(w, "ok")
+	})
+	return e.listen(addr, mux)
+}
+
+// Election and controller routes share one process-wide listener.
 func (e *aioHTTPEndpoint) listen(addr string, mux *http.ServeMux, registries ...prometheus.Gatherer) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()

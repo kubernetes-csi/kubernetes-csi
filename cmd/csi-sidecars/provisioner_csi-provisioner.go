@@ -66,7 +66,7 @@ import (
 	referenceGrantv1beta1 "sigs.k8s.io/gateway-api/pkg/client/listers/apis/v1beta1"
 )
 
-func provisioner_main(ctx context.Context, config *rest.Config) {
+func provisioner_main(ctx context.Context, config *rest.Config, startup *controllerStartup) {
 
 	if err := utilfeature.DefaultMutableFeatureGate.SetFromMap(featureGates); err != nil {
 		klog.Fatal(err)
@@ -586,5 +586,5 @@ func provisioner_main(ctx context.Context, config *rest.Config) {
 		}
 	}
 
-	runAIOController(ctx, run, mux, utilfeature.DefaultFeatureGate.Enabled(features.ReleaseLeaderElectionOnExit))
+	startup.runController(ctx, provisionerName, run, utilfeature.DefaultFeatureGate.Enabled(features.ReleaseLeaderElectionOnExit))
 }

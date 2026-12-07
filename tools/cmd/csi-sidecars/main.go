@@ -306,18 +306,18 @@ func main() {
 		requestShutdown()
 	}()
 
-	runControllers := func(ctx context.Context) error {
+	runControllers := func(ctx context.Context, startup *controllerStartup) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		controllerResults := make(chan error, len(controllersToEnable))
-		start := func(name string, run func(context.Context, *rest.Config)) {
+		start := func(name string, run func(context.Context, *rest.Config, *controllerStartup)) {
 			go func() {
 				if ctx.Err() == nil {
 					controllerConfig := *kubeClientConfig
 					// client-go's config copies can write to the exec provider config.
 					controllerConfig.ExecProvider = kubeClientConfig.ExecProvider.DeepCopy()
-					run(ctx, &controllerConfig)
+					run(ctx, &controllerConfig, startup)
 				}
 				controllerResults <- controllerStopped(name)
 			}()
@@ -353,7 +353,7 @@ func main() {
 	if standardflags.Configuration.LeaderElection {
 		err = runWithConsolidatedLease(context.Background(), kubeClientConfig, controllersToEnable, requestShutdown, runControllers)
 	} else {
-		err = runControllers(context.Background())
+		err = runControllers(context.Background(), nil)
 	}
 	if err != nil {
 		klog.Fatal(err)

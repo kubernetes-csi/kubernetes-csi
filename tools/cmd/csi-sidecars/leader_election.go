@@ -18,16 +18,10 @@ package main
 
 import (
 	"context"
-	"fmt"
-	"net/http"
 	"os"
 	"regexp"
 	"strings"
 	"sync"
-
-	csileaderelection "github.com/kubernetes-csi/csi-lib-utils/leaderelection"
-	"github.com/kubernetes-csi/csi-lib-utils/standardflags"
-	clientleaderelection "k8s.io/client-go/tools/leaderelection"
 )
 
 var invalidLeaderElectionName = regexp.MustCompile("[^a-zA-Z0-9-]")
@@ -62,9 +56,26 @@ func (l *controllerLifecycle) wait() {
 	l.running.Wait()
 }
 
-// runAIOController registers a controller for coordinated process shutdown.
-// With leader election enabled, AIO calls this only after the shared Lease is held.
-func runAIOController(ctx context.Context, run func(context.Context), mux *http.ServeMux, releaseOnExit bool) {
+// Each enabled entrypoint reports its driver after completing initialization.
+type controllerStartup struct {
+	initialized chan string
+	ready       chan struct{}
+	leading     chan struct{}
+}
+
+func (s *controllerStartup) runController(ctx context.Context, driver string, run func(context.Context), releaseOnExit bool) {
+	if s != nil {
+		select {
+		case s.initialized <- driver:
+		case <-processShutdown:
+			return
+		}
+		select {
+		case <-s.leading:
+		case <-processShutdown:
+			return
+		}
+	}
 	if !controllersInElection.begin(processShutdown) {
 		return
 	}
@@ -81,15 +92,6 @@ func runAIOController(ctx context.Context, run func(context.Context), mux *http.
 			case <-ctx.Done():
 			}
 		}()
-	}
-	if healthCheck, ok := ctx.Value(consolidatedLeaseContextKey{}).(*clientleaderelection.HealthzAdaptor); ok && standardflags.Configuration.HttpEndpoint != "" {
-		mux.HandleFunc(csileaderelection.HealthCheckerAddress, func(w http.ResponseWriter, r *http.Request) {
-			if err := healthCheck.Check(r); err != nil {
-				http.Error(w, fmt.Sprintf("internal server error: %v", err), http.StatusInternalServerError)
-				return
-			}
-			fmt.Fprint(w, "ok")
-		})
 	}
 	run(ctx)
 }

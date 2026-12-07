@@ -51,7 +51,7 @@ import (
 	_ "k8s.io/component-base/metrics/prometheus/workqueue"               // register work queues in the default legacy registry
 )
 
-func resizer_main(ctx context.Context, config *rest.Config) {
+func resizer_main(ctx context.Context, config *rest.Config, startup *controllerStartup) {
 
 	effectiveResizeTimeout, effectiveModifyTimeout := *resizeTimeout, *modifyTimeout
 
@@ -221,7 +221,7 @@ func resizer_main(ctx context.Context, config *rest.Config) {
 		}
 	}
 
-	runAIOController(ctx, run, mux, utilfeature.DefaultFeatureGate.Enabled(features.ReleaseLeaderElectionOnExit))
+	startup.runController(ctx, driverName, run, utilfeature.DefaultFeatureGate.Enabled(features.ReleaseLeaderElectionOnExit))
 }
 
 func getDriverName(client csi.Client, timeout time.Duration) (string, error) {

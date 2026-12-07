@@ -64,7 +64,7 @@ const (
 
 // Command line flags
 
-func snapshotter_main(ctx context.Context, config *rest.Config) {
+func snapshotter_main(ctx context.Context, config *rest.Config, startup *controllerStartup) {
 
 	if err := utilfeature.DefaultMutableFeatureGate.SetFromMap(featureGates); err != nil {
 		klog.Fatal("Error while parsing feature gates: ", err)
@@ -298,7 +298,7 @@ func snapshotter_main(ctx context.Context, config *rest.Config) {
 		}
 	}
 
-	runAIOController(ctx, run, mux, utilfeature.DefaultFeatureGate.Enabled(features.ReleaseLeaderElectionOnExit))
+	startup.runController(ctx, driverName, run, utilfeature.DefaultFeatureGate.Enabled(features.ReleaseLeaderElectionOnExit))
 
 }
 

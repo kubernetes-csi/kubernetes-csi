@@ -68,10 +68,10 @@ elif command[0] == "get" and command[1].startswith("lease/"):
     if lease == "csi-sidecars-hostpath-csi-k8s-io":
         if not aio_applied:
             sys.exit("AIO lease checked before AIO deployment")
-        print("aio-holder|completed|")
+        print("aio-holder")
     elif aio_applied:
         transitions = 0 if lease == os.environ.get("UNCHANGED_LEASE") else 1
-        print(f"uid-{lease}|{transitions}|")
+        print(f"uid-{lease}|{transitions}|aio-holder")
     else:
         print(f"uid-{lease}|0|csi-hostpathplugin-0")
 elif args == ["-n", "kube-system", "get", "deployment/snapshot-controller"]:
@@ -197,11 +197,11 @@ class DeploymentTests(unittest.TestCase):
         self.assertFalse(any(e["args"] == ["apply", "-f", "-"] for e in events))
         self.assertFalse(self.driver.exists())
 
-    def test_completed_marker_without_lease_transition_fails_migration(self):
+    def test_unchanged_lease_transition_fails_migration(self):
         lease = "external-attacher-leader-hostpath-csi-k8s-io"
         result, _ = self.run_deploy(UNCHANGED_LEASE=lease)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn(f"legacy Lease {lease} was not taken over and released", result.stderr)
+        self.assertIn(f"legacy Lease {lease} was not taken over by the AIO leader", result.stderr)
         self.assertFalse(self.driver.exists())
 
     def test_manual_local_rbac_changes_are_applied(self):

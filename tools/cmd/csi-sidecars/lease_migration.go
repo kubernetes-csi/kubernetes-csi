@@ -23,240 +23,159 @@ import (
 	"os"
 	"sort"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"time"
 
-	"github.com/kubernetes-csi/csi-lib-utils/connection"
 	csileaderelection "github.com/kubernetes-csi/csi-lib-utils/leaderelection"
-	csirpc "github.com/kubernetes-csi/csi-lib-utils/rpc"
 	"github.com/kubernetes-csi/csi-lib-utils/standardflags"
 	"github.com/kubernetes-csi/csi-sidecars/cmd/csi-sidecars/config"
 	"github.com/kubernetes-csi/csi-sidecars/pkg/attacher/pkg/features"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/uuid"
-	"k8s.io/apimachinery/pkg/util/wait"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	clientleaderelection "k8s.io/client-go/tools/leaderelection"
 	"k8s.io/client-go/tools/leaderelection/resourcelock"
-	"k8s.io/client-go/util/retry"
-	"k8s.io/klog/v2"
 )
-
-const migrationStatusAnnotation = "aio.csi.k8s.io/migration-status"
-const migrationReleasePendingAnnotation = "aio.csi.k8s.io/migration-release-pending"
 
 type leaseRef struct {
 	namespace string
 	name      string
 }
 
-type heldLegacyLease struct {
-	ref    leaseRef
-	cancel context.CancelFunc
-	done   <-chan struct{}
-	lost   <-chan struct{}
-}
-
-// runWithConsolidatedLease starts the selected controllers only after the AIO
-// leader holds its own Lease and the legacy Lease migration has completed.
-func runWithConsolidatedLease(ctx context.Context, kubeConfig *rest.Config, enabled map[string]bool, requestShutdown func(), run func(context.Context) error) error {
+// Initialize all controllers before advertising a healthy standby. Their workers
+// remain behind the leadership barrier until every required Lease is held.
+func runWithConsolidatedLease(ctx context.Context, kubeConfig *rest.Config, enabled map[string]bool, requestShutdown func(), run func(context.Context, *controllerStartup) error) error {
 	opts := standardflags.Configuration
 	client, err := kubernetes.NewForConfig(kubeConfig)
 	if err != nil {
 		return fmt.Errorf("create leader election client: %w", err)
 	}
+	startup := &controllerStartup{initialized: make(chan string), ready: make(chan struct{}), leading: make(chan struct{})}
+	watchdogs := make([]*clientleaderelection.HealthzAdaptor, len(enabled)+1)
+	for i := range watchdogs {
+		watchdogs[i] = clientleaderelection.NewLeaderHealthzAdaptor(csileaderelection.DefaultHealthCheckTimeout)
+	}
+	if opts.HttpEndpoint != "" {
+		if opts.MetricsAddress != "" || opts.MetricsPath == csileaderelection.HealthCheckerAddress {
+			return fmt.Errorf("--http-endpoint requires a distinct metrics path and an empty --metrics-address")
+		}
+		if err := sharedHTTP.listenForElection(opts.HttpEndpoint, startup.ready, watchdogs); err != nil {
+			return err
+		}
+	}
 
-	lookupCtx, cancelLookup := context.WithTimeout(ctx, 30*time.Second)
-	defer cancelLookup()
-	go func() {
+	done := make(chan error, 1)
+	go func() { done <- run(ctx, startup) }()
+	var driver string
+	for range enabled {
 		select {
-		case <-processShutdown:
-			cancelLookup()
-		case <-lookupCtx.Done():
+		case name := <-startup.initialized:
+			if driver != "" && driver != name {
+				return fmt.Errorf("controllers reported different CSI driver names %q and %q", driver, name)
+			}
+			driver = name
+		case err := <-done:
+			return err
 		}
-	}()
-	conn, err := connection.ConnectWithoutMetrics(lookupCtx, opts.CSIAddress)
-	if err != nil {
-		if shutdownRequested() {
-			return nil
-		}
-		return fmt.Errorf("connect to CSI driver for Lease migration: %w", err)
 	}
-	driverName, err := csirpc.GetDriverName(lookupCtx, conn)
-	conn.Close()
-	if err != nil {
-		if shutdownRequested() {
-			return nil
-		}
-		return fmt.Errorf("get CSI driver name for Lease migration: %w", err)
-	}
-	if shutdownRequested() {
-		return nil
-	}
-
 	namespace := opts.LeaderElectionNamespace
 	if namespace == "" {
 		namespace = defaultLeaderElectionNamespace()
 	}
-	consolidated := leaseRef{namespace: namespace, name: sanitizeLeaderElectionName("csi-sidecars-" + driverName)}
-	legacy, err := legacyLeaseRefs(driverName, namespace, enabled, config.Configuration.LegacyLeaseOverrides)
+	consolidated := leaseRef{namespace: namespace, name: sanitizeLeaderElectionName("csi-sidecars-" + driver)}
+	legacy, err := legacyLeaseRefs(driver, namespace, enabled, config.Configuration.LegacyLeaseOverrides)
 	if err != nil {
 		return err
 	}
-	for _, ref := range legacy {
-		if ref == consolidated {
-			return fmt.Errorf("legacy Lease %s/%s equals the consolidated Lease", ref.namespace, ref.name)
-		}
-	}
-
 	hostname, err := os.Hostname()
 	if err != nil {
-		return fmt.Errorf("get leader election identity: %w", err)
+		return err
 	}
-	// Legacy sidecars use only the hostname. A process-unique suffix prevents an
-	// AIO container in the same Pod from mistaking their active Lease for its own.
 	identity := sanitizeLeaderElectionName(hostname + "-" + string(uuid.NewUUID()))
-	lock, err := newLeaseLock(client, consolidated, identity, opts.LeaderElectionLabels)
-	if err != nil {
-		return err
-	}
-	healthCheck := clientleaderelection.NewLeaderHealthzAdaptor(csileaderelection.DefaultHealthCheckTimeout)
-	electionCtx, cancelElection := context.WithCancel(ctx)
-	defer cancelElection()
-	var started atomic.Bool
-	finished := make(chan error, 1)
-	lost := make(chan struct{}, 1)
-	go func() {
-		select {
-		case <-processShutdown:
-			if !started.Load() {
-				cancelElection()
-			}
-		case <-electionCtx.Done():
+	refs := append([]leaseRef{consolidated}, legacy...)
+	locks := make([]resourcelock.Interface, len(refs))
+	for i, ref := range refs {
+		var labels map[string]string
+		if i == 0 {
+			labels = opts.LeaderElectionLabels
+		} else if ref == consolidated {
+			return fmt.Errorf("legacy Lease %s/%s equals the consolidated Lease", ref.namespace, ref.name)
 		}
-	}()
-
-	if err := prepareElection(electionCtx, client, opts, config.Configuration.LegacyRolloutSelector, healthCheck); err != nil {
-		if shutdownRequested() && errors.Is(err, context.Canceled) {
-			return nil
-		}
-		return err
-	}
-
-	clientleaderelection.RunOrDie(electionCtx, consolidatedElectionConfig(lock, opts, healthCheck,
-		clientleaderelection.LeaderCallbacks{
-			OnStartedLeading: func(leaderCtx context.Context) {
-				if leaderCtx.Err() != nil || shutdownRequested() {
-					return
-				}
-				started.Store(true)
-				migrationCtx, cancelMigration := context.WithCancel(leaderCtx)
-				stopMigrationWatcher := make(chan struct{})
-				go func() {
-					select {
-					case <-processShutdown:
-						cancelMigration()
-					case <-stopMigrationWatcher:
-					}
-				}()
-				err := migrateLegacyLeases(migrationCtx, client, consolidated, legacy, identity, opts)
-				close(stopMigrationWatcher)
-				cancelMigration()
-				if err == nil && leaderCtx.Err() == nil && !shutdownRequested() {
-					err = run(leaderCtx)
-				}
-				if shutdownRequested() && errors.Is(err, context.Canceled) {
-					err = nil
-				}
-				finished <- err
-				cancelElection()
-			},
-			OnStoppedLeading: func() {
-				if electionCtx.Err() == nil {
-					requestShutdown()
-					lost <- struct{}{}
-				}
-			},
-		}))
-
-	select {
-	case <-lost:
-		// Exit promptly: another replica may take over once this Lease expires.
-		return fmt.Errorf("lost consolidated Lease %s/%s", consolidated.namespace, consolidated.name)
-	default:
-	}
-	if started.Load() {
-		err := <-finished
-		if utilfeature.DefaultFeatureGate.Enabled(features.ReleaseLeaderElectionOnExit) {
-			if releaseErr := releaseConsolidatedLease(lock, opts.LeaderElectionRenewDeadline); releaseErr != nil {
-				return errors.Join(err, releaseErr)
-			}
-		}
-		return err
-	}
-	return nil // follower stopped on SIGTERM or SIGINT
-}
-
-func prepareElection(ctx context.Context, client kubernetes.Interface, opts standardflags.SidecarConfiguration, selector string, healthCheck *clientleaderelection.HealthzAdaptor) error {
-	namespace := defaultLeaderElectionNamespace()
-	check := func(ctx context.Context) (bool, error) {
-		return legacyWorkloadStopped(ctx, client, namespace, selector)
-	}
-	stopped := true
-	if selector != "" {
-		parsed, err := labels.Parse(selector)
-		if err != nil || parsed.Empty() {
-			return fmt.Errorf("invalid --legacy-rollout-selector %q", selector)
-		}
-		// Check access before the first successful kubelet probe.
-		stopped, err = check(ctx)
+		locks[i], err = newLeaseLock(client, ref, identity, labels)
 		if err != nil {
 			return err
 		}
 	}
-	if opts.HttpEndpoint != "" {
-		if opts.MetricsAddress != "" {
-			return fmt.Errorf("only one of --metrics-address and --http-endpoint can be set")
-		}
-		if err := sharedHTTP.listenForElection(opts.HttpEndpoint, healthCheck); err != nil {
-			return fmt.Errorf("start leader election HTTP endpoint: %w", err)
-		}
-	}
-	if stopped {
-		return nil
-	}
-	klog.InfoS("Waiting for legacy ReplicaSets and Pods to drain", "namespace", namespace, "selector", selector)
-	return wait.PollUntilContextCancel(ctx, opts.LeaderElectionRetryPeriod, false, check)
+	return holdControllerLeases(ctx, locks, watchdogs, opts, startup, done, requestShutdown)
 }
 
-// During a forward Deployment rollout, the old ReplicaSets must have observed
-// scale-down before an empty Pod list can establish that the old sidecars are gone.
-func legacyWorkloadStopped(ctx context.Context, client kubernetes.Interface, namespace, selector string) (bool, error) {
-	options := metav1.ListOptions{LabelSelector: selector}
-	sets, err := client.AppsV1().ReplicaSets(namespace).List(ctx, options)
-	if err != nil {
-		return false, fmt.Errorf("list legacy ReplicaSets in %s: %w", namespace, err)
+// Take the consolidated Lease first, then the standalone Leases in controller
+// order. Earlier electors keep renewing while a later lock has an old holder.
+func holdControllerLeases(ctx context.Context, locks []resourcelock.Interface, watchdogs []*clientleaderelection.HealthzAdaptor, opts standardflags.SidecarConfiguration, startup *controllerStartup, done <-chan error, requestShutdown func()) error {
+	electionCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	lost := make(chan error, len(locks))
+	acquired := make(chan struct{}, len(locks))
+	electors := make([]*clientleaderelection.LeaderElector, len(locks))
+	for i, lock := range locks {
+		cfg := controllerElectionConfig(lock, opts, watchdogs[i], clientleaderelection.LeaderCallbacks{
+			OnStartedLeading: func(context.Context) { acquired <- struct{}{} },
+			OnStoppedLeading: func() {
+				if electionCtx.Err() == nil {
+					lost <- fmt.Errorf("lost controller Lease %s", lock.Describe())
+					requestShutdown()
+				}
+			},
+		})
+		elector, err := clientleaderelection.NewLeaderElector(cfg)
+		if err != nil {
+			return err
+		}
+		watchdogs[i].SetLeaderElection(elector)
+		electors[i] = elector
 	}
-	drained := true
-	for _, rs := range sets.Items {
-		if rs.Spec.Replicas == nil || *rs.Spec.Replicas != 0 || rs.Status.ObservedGeneration < rs.Generation {
-			drained = false
-			break
+	close(startup.ready)
+
+	var elections sync.WaitGroup
+	afterDrain := func(result error) error {
+		cancel()
+		elections.Wait()
+		select {
+		case err := <-lost:
+			return err
+		default:
+		}
+		if utilfeature.DefaultFeatureGate.Enabled(features.ReleaseLeaderElectionOnExit) {
+			for i := len(locks) - 1; i >= 0; i-- {
+				if electors[i].IsLeader() {
+					result = errors.Join(result, releaseControllerLease(locks[i], opts.LeaderElectionRenewDeadline))
+				}
+			}
+		}
+		return result
+	}
+	for _, elector := range electors {
+		elections.Go(func() { elector.Run(electionCtx) })
+		select {
+		case <-acquired:
+		case err := <-lost:
+			return err
+		case result := <-done:
+			return afterDrain(result)
 		}
 	}
-	// Include terminating Pods, which can still renew or reacquire a legacy Lease.
-	pods, err := client.CoreV1().Pods(namespace).List(ctx, options)
-	if err != nil {
-		return false, fmt.Errorf("list legacy Pods in %s: %w", namespace, err)
+	close(startup.leading)
+	select {
+	case result := <-done:
+		return afterDrain(result)
+	case err := <-lost:
+		return err
 	}
-	return drained && len(pods.Items) == 0, nil
 }
 
-func consolidatedElectionConfig(lock resourcelock.Interface, opts standardflags.SidecarConfiguration, healthCheck *clientleaderelection.HealthzAdaptor, callbacks clientleaderelection.LeaderCallbacks) clientleaderelection.LeaderElectionConfig {
+func controllerElectionConfig(lock resourcelock.Interface, opts standardflags.SidecarConfiguration, healthCheck *clientleaderelection.HealthzAdaptor, callbacks clientleaderelection.LeaderCallbacks) clientleaderelection.LeaderElectionConfig {
 	return clientleaderelection.LeaderElectionConfig{
 		Lock:          lock,
 		LeaseDuration: opts.LeaderElectionLeaseDuration,
@@ -269,12 +188,12 @@ func consolidatedElectionConfig(lock resourcelock.Interface, opts standardflags.
 	}
 }
 
-func releaseConsolidatedLease(lock resourcelock.Interface, timeout time.Duration) error {
+func releaseControllerLease(lock resourcelock.Interface, timeout time.Duration) error {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	record, _, err := lock.Get(ctx)
 	if err != nil {
-		return fmt.Errorf("read consolidated Lease for release: %w", err)
+		return fmt.Errorf("read controller Lease for release: %w", err)
 	}
 	if record.HolderIdentity != lock.Identity() {
 		return nil
@@ -284,18 +203,9 @@ func releaseConsolidatedLease(lock resourcelock.Interface, timeout time.Duration
 	record.LeaseDurationSeconds = 1
 	record.RenewTime = metav1.Now()
 	if err := lock.Update(ctx, *record); err != nil {
-		return fmt.Errorf("release consolidated Lease: %w", err)
+		return fmt.Errorf("release controller Lease: %w", err)
 	}
 	return nil
-}
-
-func shutdownRequested() bool {
-	select {
-	case <-processShutdown:
-		return true
-	default:
-		return false
-	}
 }
 
 func newLeaseLock(client kubernetes.Interface, ref leaseRef, identity string, labels map[string]string) (resourcelock.Interface, error) {
@@ -348,186 +258,4 @@ func legacyLeaseRefs(driverName, namespace string, enabled map[string]bool, over
 		refs = append(refs, ref)
 	}
 	return refs, nil
-}
-
-func migrateLegacyLeases(ctx context.Context, client kubernetes.Interface, consolidated leaseRef, legacy []leaseRef, identity string, opts standardflags.SidecarConfiguration) (err error) {
-	lease, err := client.CoordinationV1().Leases(consolidated.namespace).Get(ctx, consolidated.name, metav1.GetOptions{})
-	if err != nil {
-		return fmt.Errorf("read consolidated Lease: %w", err)
-	}
-	if lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity != identity {
-		return fmt.Errorf("consolidated Lease %s/%s is no longer held by this process", consolidated.namespace, consolidated.name)
-	}
-	// A completed marker alone is valid for older migrations. A pending release
-	// means a previous leader could not confirm that the legacy locks were free.
-	if lease.Annotations[migrationStatusAnnotation] == "completed" && lease.Annotations[migrationReleasePendingAnnotation] != "true" {
-		return nil
-	}
-
-	acquireCtx, cancelAcquisition := context.WithCancelCause(ctx)
-	defer cancelAcquisition(nil)
-	var held []*heldLegacyLease
-	defer func() {
-		releaseErr := releaseLegacyLeases(client, held, identity, opts.LeaderElectionRenewDeadline)
-		err = errors.Join(err, context.Cause(acquireCtx), releaseErr)
-	}()
-	for _, ref := range legacy {
-		lock, lockErr := acquireLegacyLease(acquireCtx, client, ref, identity, opts)
-		if lockErr != nil {
-			return lockErr
-		}
-		held = append(held, lock)
-		go func(lock *heldLegacyLease) {
-			select {
-			case <-lock.lost:
-				cancelAcquisition(fmt.Errorf("lost legacy Lease %s/%s", lock.ref.namespace, lock.ref.name))
-			case <-acquireCtx.Done():
-			}
-		}(lock)
-	}
-	if err := context.Cause(acquireCtx); err != nil {
-		return err
-	}
-	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		if err := acquireCtx.Err(); err != nil {
-			return context.Cause(acquireCtx)
-		}
-		lease, err := client.CoordinationV1().Leases(consolidated.namespace).Get(acquireCtx, consolidated.name, metav1.GetOptions{})
-		if err != nil {
-			return err
-		}
-		if lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity != identity {
-			return fmt.Errorf("consolidated Lease %s/%s was lost before migration completed", consolidated.namespace, consolidated.name)
-		}
-		if lease.Annotations == nil {
-			lease.Annotations = make(map[string]string)
-		}
-		lease.Annotations[migrationStatusAnnotation] = "completed"
-		lease.Annotations[migrationReleasePendingAnnotation] = "true"
-		_, err = client.CoordinationV1().Leases(consolidated.namespace).Update(acquireCtx, lease, metav1.UpdateOptions{})
-		return err
-	}); err != nil {
-		return fmt.Errorf("mark consolidated Lease migration complete: %w", err)
-	}
-	if err := releaseLegacyLeases(client, held, identity, opts.LeaderElectionRenewDeadline); err != nil {
-		held = nil
-		return err
-	}
-	held = nil
-	if err := context.Cause(acquireCtx); err != nil {
-		return err
-	}
-	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		lease, err := client.CoordinationV1().Leases(consolidated.namespace).Get(acquireCtx, consolidated.name, metav1.GetOptions{})
-		if err != nil {
-			return err
-		}
-		if lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity != identity {
-			return fmt.Errorf("consolidated Lease %s/%s was lost before migration completed", consolidated.namespace, consolidated.name)
-		}
-		delete(lease.Annotations, migrationReleasePendingAnnotation)
-		_, err = client.CoordinationV1().Leases(consolidated.namespace).Update(acquireCtx, lease, metav1.UpdateOptions{})
-		return err
-	}); err != nil {
-		return fmt.Errorf("finalize consolidated Lease migration: %w", err)
-	}
-	return context.Cause(acquireCtx)
-}
-
-func acquireLegacyLease(ctx context.Context, client kubernetes.Interface, ref leaseRef, identity string, opts standardflags.SidecarConfiguration) (*heldLegacyLease, error) {
-	waitDuration := 2 * opts.LeaderElectionLeaseDuration
-	lease, err := client.CoordinationV1().Leases(ref.namespace).Get(ctx, ref.name, metav1.GetOptions{})
-	if err != nil && !apierrors.IsNotFound(err) {
-		return nil, fmt.Errorf("read legacy Lease %s/%s: %w", ref.namespace, ref.name, err)
-	}
-	if err == nil && lease.Spec.LeaseDurationSeconds != nil {
-		// A new elector must observe the old record for its entire lease duration,
-		// even if its last renewal was long ago. Allow for the retry interval too.
-		oldLeaseWait := time.Duration(*lease.Spec.LeaseDurationSeconds)*time.Second + opts.LeaderElectionRenewDeadline + 2*opts.LeaderElectionRetryPeriod
-		if oldLeaseWait > waitDuration {
-			waitDuration = oldLeaseWait
-		}
-	}
-	lock, err := newLeaseLock(client, ref, identity, nil)
-	if err != nil {
-		return nil, err
-	}
-	runCtx, cancel := context.WithCancel(ctx)
-	acquired := make(chan struct{})
-	done := make(chan struct{})
-	lost := make(chan struct{})
-	var started atomic.Bool
-	go func() {
-		defer close(done)
-		clientleaderelection.RunOrDie(runCtx, clientleaderelection.LeaderElectionConfig{
-			Lock:            lock,
-			LeaseDuration:   opts.LeaderElectionLeaseDuration,
-			RenewDeadline:   opts.LeaderElectionRenewDeadline,
-			RetryPeriod:     opts.LeaderElectionRetryPeriod,
-			ReleaseOnCancel: true,
-			Callbacks: clientleaderelection.LeaderCallbacks{
-				OnStartedLeading: func(leaderCtx context.Context) {
-					if leaderCtx.Err() == nil {
-						started.Store(true)
-						close(acquired)
-						<-leaderCtx.Done()
-					}
-				},
-				OnStoppedLeading: func() {
-					if runCtx.Err() == nil {
-						close(lost)
-					}
-				},
-			},
-		})
-	}()
-	timer := time.NewTimer(waitDuration)
-	defer timer.Stop()
-	select {
-	case <-acquired:
-		if ctx.Err() == nil {
-			return &heldLegacyLease{ref: ref, cancel: cancel, done: done, lost: lost}, nil
-		}
-	case <-ctx.Done():
-	case <-done:
-	case <-timer.C:
-	}
-	cancel()
-	<-done
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if started.Load() {
-		return nil, fmt.Errorf("lost legacy Lease %s/%s during acquisition", ref.namespace, ref.name)
-	}
-	return nil, fmt.Errorf("timed out acquiring legacy Lease %s/%s; stop all legacy sidecars and check Lease RBAC", ref.namespace, ref.name)
-}
-
-func releaseLegacyLeases(client kubernetes.Interface, held []*heldLegacyLease, identity string, timeout time.Duration) error {
-	for _, lock := range held {
-		lock.cancel()
-	}
-	var errs []error
-	for _, lock := range held {
-		select {
-		case <-lock.done:
-		case <-time.After(timeout + time.Second):
-			errs = append(errs, fmt.Errorf("timed out releasing legacy Lease %s/%s", lock.ref.namespace, lock.ref.name))
-			continue
-		}
-		select {
-		case <-lock.lost:
-			errs = append(errs, fmt.Errorf("lost legacy Lease %s/%s before release", lock.ref.namespace, lock.ref.name))
-		default:
-		}
-		checkCtx, cancel := context.WithTimeout(context.Background(), timeout)
-		lease, err := client.CoordinationV1().Leases(lock.ref.namespace).Get(checkCtx, lock.ref.name, metav1.GetOptions{})
-		cancel()
-		if err != nil {
-			errs = append(errs, fmt.Errorf("verify legacy Lease %s/%s release: %w", lock.ref.namespace, lock.ref.name, err))
-		} else if lease.Spec.HolderIdentity != nil && *lease.Spec.HolderIdentity != "" {
-			errs = append(errs, fmt.Errorf("legacy Lease %s/%s has holder %q after release", lock.ref.namespace, lock.ref.name, *lease.Spec.HolderIdentity))
-		}
-	}
-	return errors.Join(errs...)
 }

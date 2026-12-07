@@ -32,7 +32,6 @@ func TestAIOFlags(t *testing.T) {
 		{"retry-interval-start", "1s"},
 		{"retry-interval-max", "5m0s"},
 		{"controllers", ""},
-		{"legacy-rollout-selector", ""},
 		{"resizer-resize-timeout", "10s"},
 		{"resizer-modify-timeout", "10s"},
 	}

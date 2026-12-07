@@ -119,17 +119,17 @@ run_legacy_sidecars() {
 }
 
 verify_lease_migration() {
-    local fields='{.spec.holderIdentity}{"|"}{.metadata.annotations.aio\.csi\.k8s\.io/migration-status}{"|"}{.metadata.annotations.aio\.csi\.k8s\.io/migration-release-pending}'
-    wait_for_lease csi-sidecars-hostpath-csi-k8s-io "$fields" '?*|completed|' >/dev/null
+    local holder
+    holder="$(wait_for_lease csi-sidecars-hostpath-csi-k8s-io '{.spec.holderIdentity}' '?*')"
 
     local i lease uid transitions record expected
     for i in "${!legacy_leases[@]}"; do
         lease="${legacy_leases[i]}"
         IFS='|' read -r uid transitions _ <<< "${legacy_records[i]}"
-        expected="$uid|$((transitions + 1))|"
-        record="$(get_lease "$lease" "$legacy_lease_fields")"
+        expected="$uid|$((transitions + 1))|$holder"
+        record="$(wait_for_lease "$lease" "$legacy_lease_fields" "*|*|$holder")"
         if [[ "$record" != "$expected" ]]; then
-            echo "ERROR: legacy Lease $lease was not taken over and released (before: ${legacy_records[i]}, after: $record)" >&2
+            echo "ERROR: legacy Lease $lease was not taken over by the AIO leader (before: ${legacy_records[i]}, after: $record)" >&2
             return 1
         fi
     done

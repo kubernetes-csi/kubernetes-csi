@@ -51,9 +51,8 @@ type AIOConfiguration struct {
 	ResizeTimeout time.Duration
 	ModifyTimeout time.Duration
 
-	Controllers           string
-	LegacyLeaseOverrides  string
-	LegacyRolloutSelector string
+	Controllers          string
+	LegacyLeaseOverrides string
 
 	AttacherConfiguration    attacherconfiguration.AttacherConfiguration
 	SnapshotterConfiguration SnapshotterConfiguration
@@ -73,7 +72,6 @@ func RegisterAIOFlags(flags *flag.FlagSet) {
 	flags.DurationVar(&Configuration.RetryIntervalMax, "retry-interval-max", 5*time.Minute, "Maximum retry interval of failed create volume or deletion.")
 	flags.StringVar(&Configuration.Controllers, "controllers", "", "A comma-separated list of controllers to enable. The possible values are: [resizer,attacher,provisioner,snapshotter]")
 	flags.StringVar(&Configuration.LegacyLeaseOverrides, "legacy-lease-overrides", "", "Legacy leader-election Lease overrides for migration, as controller=namespace/name pairs separated by commas.")
-	flags.StringVar(&Configuration.LegacyRolloutSelector, "legacy-rollout-selector", "", "For a rolling migration, wait for matching legacy ReplicaSets to scale to zero and their Pods to disappear in the AIO Pod namespace before leader election. Requires --leader-election.")
 	flags.DurationVar(&Configuration.ResizeTimeout, "resizer-resize-timeout", 10*time.Second, "Timeout for ControllerExpandVolume calls issued by the resizer controller.")
 	flags.DurationVar(&Configuration.ModifyTimeout, "resizer-modify-timeout", 10*time.Second, "Timeout for ControllerModifyVolume calls issued by the resizer controller.")
 }

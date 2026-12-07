@@ -89,28 +89,19 @@ In the Prow test cluster, the deployment first starts the four standalone
 sidecars from the original hostpath fixture and waits for them to hold their
 Leases. It then scales the StatefulSet to zero, waits for the old Pod to be
 deleted, and deploys AIO. Before CSI sanity and storage E2E begin, the script
-checks that migration is finalized and that each original Lease was taken over
-once and released.
+checks that the AIO leader holds all four original Leases.
 
 ### Migrating from individual controller sidecars
 
-Start AIO with `--leader-election`. It uses one Lease named
-`csi-sidecars-<driver>` in the leader-election namespace, with the driver name
-sanitized as in the individual sidecars. Without that flag, the single-replica
-mode has no Lease migration guard.
-
-For a forward RollingUpdate of a Deployment, pass `--legacy-rollout-selector`
-on every new AIO replica. The selector must match **all old ReplicaSets and
-Pods for the controllers being migrated**, including standbys, in the AIO
-Pod's namespace. It must exclude the new revision. For example, if the
-Deployment already selects `app=csi-controller`, add `sidecar-mode: aio` to
-the new Pod template's labels and use these AIO container settings:
+Enable `--leader-election` on the standalone sidecars and on all AIO replicas.
+Retain the same driver, leader-election namespace, controller set and individual
+Lease names across the rollout. The existing shared RBAC covers the required
+Lease operations. A Deployment can keep both probes during RollingUpdate:
 
 ```yaml
 args:
   - --controllers=attacher,provisioner,resizer,snapshotter
   - --leader-election
-  - --legacy-rollout-selector=app=csi-controller,sidecar-mode!=aio
   - --http-endpoint=:18080
 readinessProbe:
   httpGet: {path: /healthz/leader-election, port: 18080}
@@ -118,39 +109,20 @@ livenessProbe:
   httpGet: {path: /healthz/leader-election, port: 18080}
 ```
 
-Before upgrading, check the selection with
-`kubectl -n <namespace> get rs,pods -l 'app=csi-controller,sidecar-mode!=aio'`.
-For a single old revision, `app=csi-controller,pod-template-hash=<old-hash>`
-also selects its existing ReplicaSet and Pods using Kubernetes' built-in labels.
-Apply the updated RBAC so AIO can list ReplicaSets and Pods there. During the
-rollout a new Pod can pass both probes while the old leader continues working.
-AIO waits for every selected ReplicaSet to observe zero desired replicas and
-for every selected Pod to disappear, including terminating Pods. It then enters
-the shared election and migrates the old Leases. Reconciliation pauses between
-the last old leader stopping and the new leader starting its controllers.
-The probe reports election health on both leaders and standbys. Check the
-completion annotation, the current holder, and its renewals to verify handoff.
+AIO reports a healthy standby after every enabled controller finishes its
+pre-election initialization, including its CSI driver checks. Set probe timing
+to accommodate driver startup. A ready standby allows the Deployment to retire
+the previous Pod even with `maxUnavailable: 0`.
 
-If the selector is omitted, stop all old replicas before starting AIO. In
-either workflow, keep legacy workloads from being recreated after handoff.
-
-All AIO replicas for the same driver and leader-election namespace share that
-Lease and must use the same `--controllers` set. Only the elected replica runs
-its selected controllers. To run separate controller groups for the same
-driver, give each group a different `--leader-election-namespace` and grant its
-ServiceAccount Lease access there. If the legacy Leases live in another
-namespace, set `--legacy-lease-overrides` as described below.
-
-On its first election, the AIO leader temporarily acquires the selected old
-controllers' Leases through normal leader election, writes
-`aio.csi.k8s.io/migration-status: completed` on the AIO Lease, releases the old
-Leases, and then starts the controllers. A temporary
-`aio.csi.k8s.io/migration-release-pending` annotation makes a later leader
-repeat the check if release verification or finalization fails. It exits and
-retries on the next container restart if an old holder is still active or a
-Lease operation fails.
-Never delete an active Lease to force migration. The completion annotation is a
-record of the first check, not protection against old sidecars restarting.
+Replicas first compete for `csi-sidecars-<driver>` (sanitized). Its holder
+acquires each enabled controller's standalone Lease, waiting while a previous
+holder renews. Workers start after the same replica holds all required Leases.
+It renews them throughout processing, including after migration from an AIO
+version that recorded a completion annotation. Loss of any lock terminates the
+process. On graceful exit with `ReleaseLeaderElectionOnExit` enabled, workers
+drain before the locks are released. During handoff, new storage requests can
+wait for old Leases to expire. Verify handoff by checking that the consolidated
+and individual Leases all have the same holder and continue renewing.
 
 The default old Lease names are `external-attacher-leader-<driver>`, `<driver>`,
 `external-resizer-<driver>`, and `external-snapshotter-leader-<driver>` for
@@ -161,11 +133,9 @@ deployment; for differences, pass overrides such as
 `--legacy-lease-overrides=attacher=storage/old-attacher,resizer=storage/old-resizer`.
 Grant the AIO ServiceAccount Lease access in every overridden namespace.
 
-To roll back, stop every AIO replica and confirm its process has terminated,
-remove both migration annotations from the AIO Lease, then restore the old
-sidecars. Keep AIO stopped while the old sidecars run. Clear the annotation
-again before migrating a different set of controllers. Existing PVs, PVCs,
-VolumeAttachments, and snapshots do not need to be deleted.
+When rolling back to an older AIO binary that releases the individual Leases,
+stop all standalone replicas first. Controllers using different lock names or
+running without leader election require a stop-before-start migration.
 
 ### Running the tests locally
 

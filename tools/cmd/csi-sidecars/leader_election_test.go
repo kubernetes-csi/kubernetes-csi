@@ -77,7 +77,8 @@ func TestControllerWithoutLeaderElectionStopsOnSignal(t *testing.T) {
 	running := make(chan struct{})
 	done := make(chan struct{})
 	go func() {
-		runAIOController(context.Background(), func(ctx context.Context) {
+		var startup *controllerStartup
+		startup.runController(context.Background(), "example.csi", func(ctx context.Context) {
 			close(running)
 			<-ctx.Done()
 		}, false)

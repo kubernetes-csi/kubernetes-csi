@@ -52,14 +52,21 @@ type aioHTTPEndpoint struct {
 
 var sharedHTTP = &aioHTTPEndpoint{}
 
-// Serve the watchdog on standby Pods too. Controllers join the same listener
-// with their routes and registries after election and migration.
-func (e *aioHTTPEndpoint) listenForElection(addr string, healthCheck *clientleaderelection.HealthzAdaptor) error {
+// A standby is probeable once every controller reaches its election boundary.
+func (e *aioHTTPEndpoint) listenForElection(addr string, ready <-chan struct{}, watchdogs []*clientleaderelection.HealthzAdaptor) error {
 	mux := http.NewServeMux()
 	mux.HandleFunc(csileaderelection.HealthCheckerAddress, func(w http.ResponseWriter, r *http.Request) {
-		if err := healthCheck.Check(r); err != nil {
-			http.Error(w, fmt.Sprintf("internal server error: %v", err), http.StatusInternalServerError)
+		select {
+		case <-ready:
+		default:
+			http.Error(w, "controllers initializing", http.StatusServiceUnavailable)
 			return
+		}
+		for _, watchdog := range watchdogs {
+			if err := watchdog.Check(r); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
 		}
 		fmt.Fprint(w, "ok")
 	})

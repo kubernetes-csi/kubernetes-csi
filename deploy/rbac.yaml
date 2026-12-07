@@ -102,10 +102,9 @@ rules:
 - apiGroups: [""]
   resources: ["pods"]
   verbs: ["get"]
-# List legacy ReplicaSets during a rolling migration.
 - apiGroups: ["apps"]
   resources: ["replicasets"]
-  verbs: ["get", "list"]
+  verbs: ["get"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

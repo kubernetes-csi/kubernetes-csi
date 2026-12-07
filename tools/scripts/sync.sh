@@ -231,7 +231,7 @@ commit.message = new_message.encode()
     cp -v -- "${FILE}" "${NEW_FILE}"
     # Rewrite disposable generated copies without creating backup files.
     # AIO passes each controller a copy of the resolved Kubernetes client config.
-    sed -i "s/func main()/func ${SIDECAR}_main(ctx context.Context, config *rest.Config)/g" "${NEW_FILE}"
+    sed -i "s/func main()/func ${SIDECAR}_main(ctx context.Context, config *rest.Config, startup *controllerStartup)/g" "${NEW_FILE}"
     # Remove variables (mostly flags)
     sed -i '/^var (/,/^)/d' "${NEW_FILE}"
     # Pass context from main.go
@@ -267,8 +267,13 @@ commit.message = new_message.encode()
     sed -i '/k8s.io\/apiserver\/pkg\/server"/d' "${NEW_FILE}"
     sed -i '/github.com\/kubernetes-csi\/csi-lib-utils\/leaderelection"/d' "${NEW_FILE}"
     sed -i 's/server.SetupSignalHandler()/processShutdown/g' "${NEW_FILE}"
+    case "${SIDECAR}" in
+      attacher) driver_var=csiAttacher ;;
+      provisioner) driver_var=provisionerName ;;
+      *) driver_var=driverName ;;
+    esac
     sed -i '/^\tleaderelection\.RunWithLeaderElection($/,/^\t)$/c\
-\trunAIOController(ctx, run, utilfeature.DefaultFeatureGate.Enabled(features.ReleaseLeaderElectionOnExit))' "${NEW_FILE}"
+\tstartup.runController(ctx, '"${driver_var}"', run, utilfeature.DefaultFeatureGate.Enabled(features.ReleaseLeaderElectionOnExit))' "${NEW_FILE}"
 
     # Dead imports
     sed -i '/goflag/d' "${NEW_FILE}"
